@@ -19,13 +19,6 @@ $script:bbPath = "C:\apps\Bluebeam21installer"
 $script:reviztoUrl = "https://update.revizto.com/v5/msi64"
 $script:reviztoMsiPath = "C:\apps\Revizto_x64.msi"
 $script:reviztoLogPath = "C:\apps\ReviztoInstall.log"
-$script:clickShareFolder = "C:\apps\ClickShare"
-$script:clickShareZipPath = "C:\apps\ClickShare\R3306194_66_ApplicationSw.zip"
-$script:clickShareExtractPath = "C:\apps\ClickShare\R3306194_66_ApplicationSw"
-$script:clickShareLogPath = "C:\apps\ClickShare\ClickShareInstall.log"
-$script:clickShareDownloadApi = "https://data.barco.com/api/TechDoc_GetTDEFileDownloadUrl?FileNumber=R3306194&TdeType=3&CountryCode=AU&FileRevision=66&isChina=false"
-$script:clickShareFallbackUrl = "https://community.chocolatey.org/api/v2/package/clickshare-desktop/4.51.0.7"
-$script:clickShareSha256 = "f7ff17e86461210e80499da03395e360a492c88472fe595d6a2dc3a65a585e4f"
 $script:outlookClassicUrl = "https://go.microsoft.com/fwlink/?linkid=2276500&clcid=0x409"
 $script:outlookClassicInstallerPath = "C:\apps\OutlookClassicSetup.exe"
 $script:mainForm = $null
@@ -396,6 +389,67 @@ function Join-Domain {
     Write-Log -Message "Domain join command completed." -Level "Success"
 }
 
+function Get-RepairEntraState {
+    $output = (& dsregcmd.exe /status 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $output -notmatch '(?m)^\s*AzureAdJoined\s*:\s*(YES|NO)\s*$') {
+        throw 'Unable to determine Microsoft Entra join status.'
+    }
+    $joined = $Matches[1] -eq 'YES'
+    $computer = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+    $tenant = if ($output -match '(?m)^\s*TenantName\s*:\s*([^\r\n]+)') { $Matches[1].Trim() } else { '' }
+    $auth = if ($output -match '(?m)^\s*DeviceAuthStatus\s*:\s*([^\r\n]+)') { $Matches[1].Trim() } else { 'Unavailable' }
+    [pscustomobject]@{
+        EntraJoined = $joined
+        DomainJoined = [bool]$computer.PartOfDomain
+        Domain = $computer.Domain
+        Tenant = $tenant
+        DeviceAuthStatus = $auth
+        WorkplaceJoined = ($output -match '(?m)^\s*WorkplaceJoined\s*:\s*YES\s*$')
+    }
+}
+
+function Test-RepairEntraJoin {
+    $state = Get-RepairEntraState
+    $description = if ($state.EntraJoined -and $state.DomainJoined) { 'Hybrid Microsoft Entra joined' }
+        elseif ($state.EntraJoined) { 'Microsoft Entra joined' }
+        elseif ($state.DomainJoined) { 'AD domain joined only' }
+        elseif ($state.WorkplaceJoined) { 'Workplace registered (current user); not Entra joined' }
+        else { 'Not joined to Microsoft Entra ID or AD' }
+    $level = if ($state.EntraJoined) { 'Success' } else { 'Warning' }
+    Write-Log -Message $description -Level $level
+    if ($state.Tenant) { Write-Log -Message "Tenant: $($state.Tenant)" }
+    if ($state.EntraJoined) { Write-Log -Message "Device authentication: $($state.DeviceAuthStatus)" }
+    Set-StatusValue 'Entra' $description $(if ($state.EntraJoined) { 'Good' } else { 'Warning' })
+    Set-StatusValue 'Domain' $(if ($state.DomainJoined) { "Joined: $($state.Domain)" } else { 'Not domain joined' }) $(if ($state.DomainJoined) { 'Good' } else { 'Warning' })
+    [void][System.Windows.Forms.MessageBox]::Show($script:mainForm, "$description`r`nTenant: $($state.Tenant)`r`nDevice authentication: $($state.DeviceAuthStatus)", 'Entra Join Status', 'OK', 'Information')
+}
+
+function Start-RepairEntraJoin {
+    $state = Get-RepairEntraState
+    if ($state.EntraJoined) {
+        Complete-SetupStep entra "Entra join verified"
+        Write-Log -Message 'Device is already Entra joined; no changes made.' -Level 'Warning'
+        Test-RepairEntraJoin
+        return
+    }
+    if ($state.DomainJoined) {
+        throw 'This PC is already joined to Active Directory. Use your hybrid join or approved domain-to-Entra migration process. No domain membership has been changed.'
+    }
+    $edition = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name EditionID -ErrorAction Stop).EditionID
+    if ($edition -match '^(Core|Starter)') { throw 'Windows Home does not support Microsoft Entra join. Upgrade to a supported edition first.' }
+    if (-not [Environment]::UserInteractive -or [System.Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) {
+        throw 'Entra join requires an interactive Windows desktop session.'
+    }
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run the Repair Menu as a local administrator.' }
+    $message = "Windows will open Access work or school.`r`n`r`n1. Select Connect.`r`n2. Select Join this device to Microsoft Entra ID (not just Add account).`r`n3. Sign in with the intended organisation account and complete MFA.`r`n4. Confirm the organisation and finish.`r`n5. Return here and select Verify Microsoft Entra Join.`r`n`r`nUse your approved provisioning account. Intune auto-enrollment depends on tenant policy. Existing Windows profiles are not migrated."
+    if ($state.WorkplaceJoined) { $message += "`r`n`r`nA work account is already registered for this user. Review existing connections if Windows blocks the join." }
+    if (-not (Confirm-Action -Message $message)) { return }
+    Start-Process 'ms-settings:workplace' -ErrorAction Stop
+    Write-Log -Message 'Opened Windows Entra join workflow. Join is not yet verified; use Verify Microsoft Entra Join after authentication.' -Level 'Info'
+}
+
 function Repair-Windows {
     Write-Log -Message "This process can take 15-30 minutes and may require a restart." -Level "Warning"
     if (Confirm-Action -Message "Run DISM RestoreHealth?") {
@@ -589,7 +643,7 @@ function Update-Windows {
     }
 
     Import-Module PSWindowsUpdate
-    $updateOutput = Install-WindowsUpdate -AcceptAll -AutoReboot | Out-String
+    $updateOutput = Install-WindowsUpdate -AcceptAll -IgnoreReboot | Out-String
     Write-TextBlock -Text $updateOutput -Level "Info"
     Write-Log -Message "Windows update command completed." -Level "Success"
 }
@@ -647,7 +701,7 @@ function Download-And-Open-Ninite {
     Write-Log -Message "Downloading Ninite installer." -Level "Info"
     Invoke-WebRequest -Uri $niniteUrl -OutFile $outputPath
     Write-Log -Message "Downloaded Ninite to $outputPath" -Level "Success"
-    Start-LoggedProcess -FilePath $outputPath -Description "Ninite installer"
+    Start-LoggedProcess -FilePath $outputPath -Description "Ninite installer" -Wait
 }
 
 function Download-MS-Teams {
@@ -671,6 +725,7 @@ function Download-MS-Teams {
     Start-Sleep -Seconds 5
 
     Start-LoggedProcess -FilePath $bootstrapperPath -Arguments "-p -o `"$msixPath`"" -Description "Teams Bootstrapper" -Wait
+    Complete-SetupStep teams "Teams bootstrapper exited successfully"
 }
 
 function Download-Agent {
@@ -681,7 +736,8 @@ function Download-Agent {
     Write-Log -Message "Downloading First Focus Agent." -Level "Info"
     Invoke-WebRequest -Uri $agentUrl -OutFile $agentPath
     Write-Log -Message "Downloaded Agent MSI package to $agentPath" -Level "Success"
-    Start-LoggedProcess -FilePath $agentPath -Description "First Focus Agent installer" -Wait
+    Start-LoggedProcess -FilePath "msiexec.exe" -Arguments "/i `"$agentPath`"" -Description "First Focus Agent installer" -Wait
+    Complete-SetupStep agent "MSI installer exited successfully"
 }
 
 function Download-Bluebeam21 {
@@ -701,7 +757,8 @@ function Download-Bluebeam21 {
     }
 
     Write-Log -Message "Running $($bbMsi.Name)." -Level "Info"
-    Start-LoggedProcess -FilePath $bbMsi.FullName -Description "Bluebeam 21 installer" -Wait
+    Start-LoggedProcess -FilePath "msiexec.exe" -Arguments "/i `"$($bbMsi.FullName)`"" -Description "Bluebeam 21 installer" -Wait
+    Complete-SetupStep bluebeam "MSI installer exited successfully"
 }
 
 
@@ -733,92 +790,7 @@ function Download-Revizto {
     Start-LoggedProcess -FilePath "msiexec.exe" -Arguments $arguments -Description "Revizto installer" -Wait
 
     Write-Log -Message "Revizto installation completed." -Level "Success"
-}
-
-function Download-And-Install-ClickShare {
-    Write-Log -Message "This will download and silently install the Barco ClickShare Desktop App." -Level "Warning"
-    if (-not (Confirm-Action -Message "Download and silently install Barco ClickShare? The Barco EULA will be accepted as part of the silent installation.")) {
-        return
-    }
-
-    Ensure-Directory -Path $script:clickShareFolder
-
-    if (Test-Path -LiteralPath $script:clickShareZipPath) {
-        Remove-Item -LiteralPath $script:clickShareZipPath -Force
-    }
-
-    Write-Log -Message "Trying the official Barco ClickShare revision 66 download service." -Level "Info"
-    $headers = @{
-        Accept = "application/json"
-        Referer = "https://www.barco.com/en/support/software/r3306194"
-        "User-Agent" = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) PowerShell"
-    }
-    $officialDownloadSucceeded = $false
-    try {
-        $downloadResponse = Invoke-RestMethod -Uri $script:clickShareDownloadApi -Headers $headers -Method Get -ErrorAction Stop
-        $downloadUrl = if ($downloadResponse.downloadUrl) {
-            [string]$downloadResponse.downloadUrl
-        } elseif ($downloadResponse -is [string] -and $downloadResponse -match "^https?://") {
-            [string]$downloadResponse
-        } else {
-            $null
-        }
-        if ([string]::IsNullOrWhiteSpace($downloadUrl)) {
-            throw "The response did not contain a download URL."
-        }
-        Write-Log -Message "Downloading R3306194_66_ApplicationSw.zip from Barco." -Level "Info"
-        Invoke-WebRequest -Uri $downloadUrl -OutFile $script:clickShareZipPath -UseBasicParsing -ErrorAction Stop
-        $officialDownloadSucceeded = $true
-    } catch {
-        Write-Log -Message "Barco's Cloudflare protection blocked the automated download. Trying the verified package fallback." -Level "Warning"
-    }
-
-    if (-not $officialDownloadSucceeded) {
-        $packageArchive = Join-Path $script:clickShareFolder "ClickShare_4.51.0.7_Package.zip"
-        $packageExtract = Join-Path $script:clickShareFolder "ClickShare_4.51.0.7_Package"
-        Remove-Item -LiteralPath $packageArchive -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $packageExtract -Recurse -Force -ErrorAction SilentlyContinue
-
-        Write-Log -Message "Downloading the Chocolatey redistribution of the Barco ClickShare 4.51.0.7 package." -Level "Info"
-        Invoke-WebRequest -Uri $script:clickShareFallbackUrl -OutFile $packageArchive -UseBasicParsing -ErrorAction Stop
-        Expand-Archive -LiteralPath $packageArchive -DestinationPath $packageExtract -Force
-        $redistributedZip = Get-ChildItem -LiteralPath $packageExtract -Filter "R3306194_66_ApplicationSw.zip" -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-        if (-not $redistributedZip) {
-            throw "The fallback package did not contain R3306194_66_ApplicationSw.zip."
-        }
-        Copy-Item -LiteralPath $redistributedZip.FullName -Destination $script:clickShareZipPath -Force
-        Remove-Item -LiteralPath $packageArchive -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $packageExtract -Recurse -Force -ErrorAction SilentlyContinue
-    }
-
-    $actualHash = (Get-FileHash -LiteralPath $script:clickShareZipPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
-    if ($actualHash -ne $script:clickShareSha256) {
-        Remove-Item -LiteralPath $script:clickShareZipPath -Force -ErrorAction SilentlyContinue
-        throw "The ClickShare ZIP failed its SHA-256 validation and was removed. Expected $($script:clickShareSha256), received $actualHash."
-    }
-    Write-Log -Message "ClickShare ZIP passed Barco SHA-256 validation." -Level "Success"
-
-    if (Test-Path -LiteralPath $script:clickShareExtractPath) {
-        Remove-Item -LiteralPath $script:clickShareExtractPath -Recurse -Force
-    }
-    Ensure-Directory -Path $script:clickShareExtractPath
-    Write-Log -Message "Extracting the ClickShare installation package." -Level "Info"
-    Expand-Archive -LiteralPath $script:clickShareZipPath -DestinationPath $script:clickShareExtractPath -Force
-
-    $msi = Get-ChildItem -LiteralPath $script:clickShareExtractPath -Filter "ClickShare_Installer.msi" -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $msi) {
-        throw "ClickShare_Installer.msi was not found inside R3306194_66_ApplicationSw.zip."
-    }
-
-    $arguments = "/i `"$($msi.FullName)`" /qn /norestart ACCEPT_EULA=YES /l*v `"$($script:clickShareLogPath)`""
-    Write-Log -Message "Installing ClickShare silently. MSI log: $($script:clickShareLogPath)" -Level "Info"
-    $process = Start-Process -FilePath "msiexec.exe" -ArgumentList $arguments -Wait -PassThru
-    switch ($process.ExitCode) {
-        0 { Write-Log -Message "ClickShare silent installation completed successfully." -Level "Success" }
-        1641 { Write-Log -Message "ClickShare installed successfully and initiated a restart." -Level "Warning" }
-        3010 { Write-Log -Message "ClickShare installed successfully. A restart is required." -Level "Warning" }
-        default { throw "ClickShare installation failed with MSI exit code $($process.ExitCode). See $($script:clickShareLogPath)." }
-    }
+    Complete-SetupStep revizto "MSI installer exited successfully"
 }
 
 function Download-And-Install-OutlookClassic {
@@ -862,6 +834,7 @@ function Install-AdobeReader {
     }
 
     Invoke-ConsoleCommand -FilePath "winget.exe" -Arguments "install -e --id Adobe.Acrobat.Reader.32-bit -h" -Description "Adobe Acrobat Reader installation"
+    Complete-SetupStep adobe "winget returned success"
 }
 
 function Remove-HPBloatware {
@@ -1171,6 +1144,359 @@ function Update-DeviceStatus {
     Write-Log -Message "Device status refreshed." -Level "Success"
 }
 
+function Show-WifiManager {
+    # Uses English netsh output; no external modules are required.
+    $dialog = New-Object System.Windows.Forms.Form
+    $dialog.Text = 'Wi-Fi Manager'
+    $dialog.StartPosition = 'CenterParent'
+    $dialog.ClientSize = New-Object System.Drawing.Size(680, 480)
+    $dialog.FormBorderStyle = 'FixedDialog'
+    $dialog.MaximizeBox = $false
+    $dialog.MinimizeBox = $false
+    $dialog.Font = New-Object System.Drawing.Font('Segoe UI', 10)
+    $dialog.BackColor = [System.Drawing.Color]::WhiteSmoke
+
+    function Add-WifiControl($type, $text, $x, $y, $w, $h) {
+        $control = New-Object "System.Windows.Forms.$type"
+        $control.Text = $text
+        $control.SetBounds($x, $y, $w, $h)
+        $dialog.Controls.Add($control)
+        return $control
+    }
+    function Invoke-Wlan([string[]]$Command) {
+        $output = & netsh.exe wlan @Command 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0) { throw $output.Trim() }
+        return $output
+    }
+    $null = Add-WifiControl Label 'Wireless adapter:' 12 15 140 25
+    $adapter = Add-WifiControl ComboBox '' 150 12 350 28
+    $adapter.DropDownStyle = 'DropDownList'
+    $scan = Add-WifiControl Button 'Scan / Refresh' 510 10 155 32
+    $list = Add-WifiControl ListView '' 12 52 653 235
+    $list.View = 'Details'
+    $list.FullRowSelect = $true
+    $list.MultiSelect = $false
+    $list.HideSelection = $false
+    $list.GridLines = $true
+    $null = $list.Columns.Add('Network (SSID)', 280)
+    $null = $list.Columns.Add('Signal', 80)
+    $null = $list.Columns.Add('Authentication', 165)
+    $null = $list.Columns.Add('Encryption', 105)
+    $null = Add-WifiControl Label 'Password:' 12 304 100 25
+    $password = Add-WifiControl TextBox '' 115 300 380 28
+    $password.UseSystemPasswordChar = $true
+    $show = Add-WifiControl CheckBox 'Show password' 505 300 160 28
+    $auto = Add-WifiControl CheckBox 'Connect automatically' 115 334 250 28
+    $auto.Checked = $true
+    $saved = Add-WifiControl CheckBox 'Use saved profile' 365 334 260 28
+    $connect = Add-WifiControl Button 'Connect' 12 378 150 35
+    $disconnect = Add-WifiControl Button 'Disconnect' 172 378 150 35
+    $close = Add-WifiControl Button 'Close' 515 378 150 35
+    $status = Add-WifiControl Label 'Ready' 12 425 653 48
+    $connect.BackColor = [System.Drawing.Color]::FromArgb(34,93,138)
+    $connect.ForeColor = [System.Drawing.Color]::White
+    $connect.FlatStyle = 'Flat'
+    $show.Add_CheckedChanged({ $password.UseSystemPasswordChar = -not $show.Checked })
+    $saved.Add_CheckedChanged({ $password.Enabled = -not $saved.Checked; $auto.Enabled = -not $saved.Checked })
+    $close.Add_Click({ $dialog.Close() })
+
+    function Update-WifiList {
+        $list.Items.Clear()
+        $status.Text = 'Scanning available networks...'
+        $dialog.Refresh()
+        $previous = [string]$adapter.SelectedItem
+        $interfaces = Invoke-Wlan -Command @('show','interfaces')
+        $names = @([regex]::Matches($interfaces, '(?m)^\s*Name\s*:\s*(.+?)\s*$') | ForEach-Object { $_.Groups[1].Value.Trim() })
+        $adapter.Items.Clear()
+        foreach ($name in $names) { $null = $adapter.Items.Add($name) }
+        if (-not $names.Count) { throw 'No wireless adapter detected. Check WLAN AutoConfig, adapter state and Windows location permissions.' }
+        if ($names -contains $previous) { $adapter.SelectedItem = $previous } else { $adapter.SelectedIndex = 0 }
+        $raw = Invoke-Wlan -Command @('show','networks','mode=bssid',"interface=$($adapter.SelectedItem)")
+        $networks = @()
+        $entry = $null
+        foreach ($line in ($raw -split '\r?\n')) {
+            if ($line -match '^\s*SSID\s+\d+\s*:\s?(.*)$') {
+                $entry = [pscustomobject]@{ SSID=$Matches[1]; Signal=0; Auth=''; Encryption=''; Interface=[string]$adapter.SelectedItem }
+                if ($entry.SSID) { $networks += $entry }
+            } elseif ($entry -and $line -match '^\s*Authentication\s*:\s*(.*)$') { $entry.Auth = $Matches[1].Trim() }
+            elseif ($entry -and $line -match '^\s*Encryption\s*:\s*(.*)$') { $entry.Encryption = $Matches[1].Trim() }
+            elseif ($entry -and $line -match '^\s*Signal\s*:\s*(\d+)%') { $entry.Signal = [Math]::Max($entry.Signal, [int]$Matches[1]) }
+        }
+        foreach ($network in ($networks | Sort-Object Signal -Descending)) {
+            $item = New-Object System.Windows.Forms.ListViewItem($network.SSID)
+            $null = $item.SubItems.Add("$($network.Signal)%")
+            $null = $item.SubItems.Add($network.Auth)
+            $null = $item.SubItems.Add($network.Encryption)
+            $item.Tag = $network
+            $null = $list.Items.Add($item)
+        }
+        $status.Text = "$($list.Items.Count) network(s) found. Select an adapter and refresh to scan it."
+        Write-Log -Message "Wi-Fi scan found $($list.Items.Count) network(s)."
+    }
+    $scan.Add_Click({
+        try { Update-WifiList } catch { $status.Text = $_.Exception.Message; Write-Log -Message 'Wi-Fi scan failed.' -Level Warning }
+    })
+    $dialog.Add_Shown({
+        try { Update-WifiList } catch { $status.Text = $_.Exception.Message }
+    })
+    $connect.Add_Click({
+        $path = $null
+        try {
+            if ($list.SelectedItems.Count -ne 1) { throw 'Select a Wi-Fi network first.' }
+            $network = $list.SelectedItems[0].Tag
+            $ssid = $network.SSID
+            $iface = [string]$adapter.SelectedItem
+            if (-not $iface) { throw 'Select a wireless adapter.' }
+            if ($network.Interface -ne $iface) { throw 'Refresh the network list for the selected adapter first.' }
+            if ([System.Windows.Forms.MessageBox]::Show($dialog, "Connect to '$ssid'? This may interrupt remote access.", 'Confirm Wi-Fi connection', 'YesNo', 'Warning') -ne 'Yes') { return }
+            $status.Text = "Connecting to $ssid..."
+            $dialog.Refresh()
+            if (-not $saved.Checked) {
+                $auth = ''; $enc = ''; $key = ''
+                if ($network.Auth -eq 'Open' -and $network.Encryption -eq 'None') {
+                    $auth = 'open'; $enc = 'none'
+                } elseif ($network.Auth -eq 'WPA2-Personal' -and $network.Encryption -in @('CCMP','AES')) {
+                    $auth = 'WPA2PSK'; $enc = 'AES'
+                    if ($password.Text.Length -lt 8 -or $password.Text.Length -gt 63) { throw 'Enter a WPA2 password of 8 to 63 characters.' }
+                    $escapedKey = [System.Security.SecurityElement]::Escape($password.Text)
+                    $key = "<sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>$escapedKey</keyMaterial></sharedKey>"
+                } else { throw 'New profiles support open and WPA2-Personal (AES) networks only. Use a saved profile or Windows Wi-Fi settings for other security types.' }
+                $escapedSsid = [System.Security.SecurityElement]::Escape($ssid)
+                $mode = if ($auto.Checked) { 'auto' } else { 'manual' }
+                $hex = [BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes($ssid)).Replace('-','')
+                $xml = @"
+<?xml version="1.0"?>
+<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
+<name>$escapedSsid</name><SSIDConfig><SSID><hex>$hex</hex><name>$escapedSsid</name></SSID></SSIDConfig>
+<connectionType>ESS</connectionType><connectionMode>$mode</connectionMode>
+<MSM><security><authEncryption><authentication>$auth</authentication><encryption>$enc</encryption><useOneX>false</useOneX></authEncryption>$key</security></MSM>
+</WLANProfile>
+"@
+                $path = Join-Path ([IO.Path]::GetTempPath()) ("wifi-" + [guid]::NewGuid().ToString() + '.xml')
+                [IO.File]::WriteAllText($path, $xml, (New-Object System.Text.UTF8Encoding($false)))
+                $result = Invoke-Wlan -Command @('add','profile',"filename=$path", "interface=$iface",'user=all')
+                Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+                $path = $null
+                $password.Clear()
+            }
+            $null = Invoke-Wlan -Command @('connect',"name=$ssid", "ssid=$ssid", "interface=$iface")
+            $connected = $false
+            for ($i=0; $i -lt 15; $i++) {
+                Start-Sleep -Seconds 1
+                $output = Invoke-Wlan -Command @('show','interfaces')
+                foreach ($block in ([regex]::Split($output, '(?m)(?=^\s*Name\s*:)'))) {
+                    if ($block -match ('(?m)^\s*Name\s*:\s*' + [regex]::Escape($iface) + '\s*$') -and $block -match '(?m)^\s*State\s*:\s*connected\s*$' -and $block -match ('(?m)^\s*SSID\s*:\s*' + [regex]::Escape($ssid) + '\s*$')) { $connected = $true; break }
+                }
+                if ($connected) { break }
+            }
+            if (-not $connected) { throw 'Connection was not confirmed within 15 seconds. Check the password, profile or signal.' }
+            $status.Text = "Connected to $ssid"
+            Write-Log -Message "Wi-Fi connected to $ssid." -Level Success
+            Complete-SetupStep wifi "Wi-Fi connection verified"
+        } catch {
+            $status.Text = $_.Exception.Message
+            Write-Log -Message 'Wi-Fi connection failed or could not be verified.' -Level Warning
+        } finally {
+            if ($path) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+            $password.Clear()
+        }
+    })
+    $disconnect.Add_Click({
+        try {
+            if (-not $adapter.SelectedItem) { throw 'Select a wireless adapter first.' }
+            if ([System.Windows.Forms.MessageBox]::Show($dialog, 'Disconnect Wi-Fi? This may interrupt remote access.', 'Confirm disconnect', 'YesNo', 'Warning') -ne 'Yes') { return }
+            $null = Invoke-Wlan -Command @('disconnect',"interface=$($adapter.SelectedItem)")
+            $status.Text = 'Disconnect requested.'
+            Write-Log -Message 'Wi-Fi disconnect requested.'
+        } catch { $status.Text = $_.Exception.Message }
+    })
+    try { [void]$dialog.ShowDialog($script:mainForm) } finally { $password.Clear(); $dialog.Dispose() }
+}
+
+function Update-OfficeDeploymentTool {
+    param([string]$Destination = '\\10.60.80.4\Software\RP Files\Office')
+    $ErrorActionPreference = 'Stop'
+    $temp = Join-Path $env:TEMP ('ODT-' + [guid]::NewGuid())
+    New-Item -ItemType Directory -Path $temp | Out-Null
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $page = Invoke-WebRequest -Uri 'https://www.microsoft.com/en-us/download/confirmation.aspx?id=49117' -UseBasicParsing
+        $url = [regex]::Match($page.Content, 'https://download\.microsoft\.com/[^"\s<>]+/officedeploymenttool_[^"\s<>]+\.exe', 'IgnoreCase').Value
+        if (-not $url) { throw 'Microsoft ODT download URL not found on the official confirmation page.' }
+        $exe = Join-Path $temp 'odt.exe'
+        Invoke-WebRequest -Uri $url -OutFile $exe -UseBasicParsing
+        $sig = Get-AuthenticodeSignature -LiteralPath $exe
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation') { throw 'ODT signature validation failed.' }
+        $p = Start-Process $exe -ArgumentList "/quiet /extract:`"$temp`"" -Wait -PassThru
+        if ($p.ExitCode -ne 0) { throw "ODT extraction failed: $($p.ExitCode)" }
+        $setup = Join-Path $temp 'setup.exe'
+        $sig = Get-AuthenticodeSignature -LiteralPath $setup
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation') { throw 'Extracted setup.exe signature validation failed.' }
+        New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+        Copy-Item -LiteralPath $setup -Destination (Join-Path $Destination 'setup.exe') -Force
+        Copy-Item -LiteralPath $exe -Destination (Join-Path $Destination ([IO.Path]::GetFileName($url))) -Force
+        Write-Output "ODT updated in $Destination"
+    } finally { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+$script:setupStatePath = 'C:\apps\setup-progress.json'
+$script:setupState = @{}
+$script:setupButtons = @{}
+$script:officeShare = '\\10.60.80.4\Software\RP Files\Office'
+function Save-SetupState {
+    Ensure-Directory -Path $script:appsPath
+    $tmp = "$($script:setupStatePath).$([guid]::NewGuid()).tmp"
+    try {
+        $script:setupState | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $tmp -Encoding UTF8 -ErrorAction Stop
+        if (Test-Path -LiteralPath $script:setupStatePath) { [IO.File]::Replace($tmp,$script:setupStatePath,($tmp + ".bak")); Remove-Item -LiteralPath ($tmp + ".bak") -Force -ErrorAction SilentlyContinue }
+        else { [IO.File]::Move($tmp,$script:setupStatePath) }
+    } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+}
+function Refresh-SetupButtons {
+    foreach ($id in $script:setupButtons.Keys) {
+        $b = $script:setupButtons[$id]
+        $done = $script:setupState.ContainsKey($id) -and $script:setupState[$id].Completed
+        $b.Text = $(if ($done) { '[Done] ' } else { '[ ] ' }) + [string]$b.Tag
+        $b.BackColor = if ($done) { [Drawing.Color]::ForestGreen } else { [Drawing.Color]::FromArgb(34,93,138) }
+    }
+}
+function Initialize-SetupState {
+    if (Test-Path -LiteralPath $script:setupStatePath) {
+        $obj = Get-Content -LiteralPath $script:setupStatePath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        foreach ($prop in $obj.PSObject.Properties) { $script:setupState[$prop.Name] = $prop.Value }
+    } else { Save-SetupState }
+    Refresh-SetupButtons
+}
+function Update-SetupDetectedState {
+    try { if ((Get-RepairEntraState).EntraJoined) { if (-not $script:setupState.ContainsKey('entra')) { Complete-SetupStep entra 'Entra join detected' }; if (-not $script:setupState.ContainsKey('entra-verify')) { Complete-SetupStep 'entra-verify' 'Entra join detected' } } } catch { Write-Log 'Entra status could not be detected.' -Level Warning }
+    try { $serial=(Get-CimInstance Win32_BIOS -ErrorAction Stop).SerialNumber; if ($env:COMPUTERNAME -eq "RPI-$serial" -and -not $script:setupState.ContainsKey('rename')) { Complete-SetupStep rename 'Current hostname verified' } } catch { }
+    try { $cs=Get-CimInstance Win32_ComputerSystem -ErrorAction Stop; if ($cs.PartOfDomain -and $cs.Domain -eq 'rootprojects.local' -and -not $script:setupState.ContainsKey('domain')) { Complete-SetupStep domain 'Domain membership verified' } } catch { }
+    try { if ((Get-PrinterDriver -Name 'TOSHIBA Universal Printer 2' -ErrorAction Stop) -and -not $script:setupState.ContainsKey('toshiba')) { Complete-SetupStep toshiba 'Driver verified' } } catch { }
+}
+function Complete-SetupStep([string]$Id, [string]$Evidence = 'Technician confirmed') {
+    $script:setupState[$Id] = @{ Completed=$true; CompletedAt=(Get-Date).ToString('o'); Evidence=$Evidence }
+    Save-SetupState
+    Refresh-SetupButtons
+}
+function New-SetupButton {
+    param([string]$Id,[string]$Text,[scriptblock]$Action,[switch]$Manual)
+    $handler = {
+        param($sender,$eventArgs)
+        $step = $sender.AccessibleName
+        $data = $script:setupActions[$step]
+        try {
+            $ErrorActionPreference = 'Stop'
+            $sender.Enabled = $false
+            Write-Log -Message ("Starting setup action: " + $sender.Tag)
+            & $data.Action
+            if ($data.Manual -and [Windows.Forms.MessageBox]::Show($script:mainForm,'Has this step actually completed successfully? Select No if cancelled, pending or unsuccessful.','Confirm completion','YesNo','Question') -eq 'Yes') { Complete-SetupStep $step }
+        } catch { Write-Log -Message $_.Exception.Message -Level Error; Show-ErrorDialog -Title $sender.Text -Message $_.Exception.Message }
+        finally { $sender.Enabled = $true }
+    }
+    $script:setupActions[$Id] = @{Action=$Action;Manual=[bool]$Manual}
+    $b = New-ActionButton -Text $Text -OnClick $handler
+    $b.Tag = $Text; $b.AccessibleName = $Id
+    $script:setupButtons[$Id] = $b
+    return $b
+}
+$script:setupActions = @{}
+function Install-ToshibaUniversal2 {
+    if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'This driver workflow requires x64 Windows and x64 PowerShell.' }
+    if (-not (Confirm-Action 'Install Toshiba Universal Printer 2 x64 driver? Review vendor terms if prompted.')) { return }
+    $dir = Join-Path $script:appsPath ('Toshiba-' + [guid]::NewGuid())
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $zip = Join-Path $dir 'driver.zip'
+    $url = 'https://www.toshiba-business.com.au/DriverDownload.ashx?d=%7B59B44DA3-6E4D-4593-8CE2-110135BCE915%7D'
+    try {
+        Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -ErrorAction Stop
+        Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $dir 'Extracted') -ErrorAction Stop
+    } catch {
+        Write-Log 'Toshiba download requires manual acceptance or did not return a ZIP.' -Level Warning
+        Start-Process 'https://www.toshiba-business.com.au/support/drivers/details?Term=e-STUDIO2000AC'
+        $picker = New-Object Windows.Forms.OpenFileDialog
+        $picker.Filter = 'Toshiba driver ZIP (*.zip)|*.zip'
+        $picker.Title = 'Download Universal 2 Windows 11 64-bit from Toshiba, then select ZIP'
+        try { if ($picker.ShowDialog($script:mainForm) -ne 'OK') { return }; Expand-Archive -LiteralPath $picker.FileName -DestinationPath (Join-Path $dir 'Extracted') -Force -ErrorAction Stop } finally { $picker.Dispose() }
+    }
+    $infs = @(Get-ChildItem (Join-Path $dir 'Extracted') -Recurse -Filter '*.inf' | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match 'TOSHIBA Universal Printer 2' -and (Get-Content -LiteralPath $_.FullName -Raw) -match 'NTamd64' })
+    if (-not $infs) { throw 'No matching x64 Toshiba Universal Printer 2 INF found.' }
+    foreach ($inf in $infs) {
+        $out = & pnputil.exe /add-driver $inf.FullName 2>&1
+        $code = $LASTEXITCODE
+        Write-TextBlock ($out | Out-String)
+        if ($code -ne 0 -and $code -ne 3010) { throw "Driver staging failed: $code" }
+    }
+    Add-PrinterDriver -Name 'TOSHIBA Universal Printer 2' -ErrorAction Stop
+    if (-not (Get-PrinterDriver -Name 'TOSHIBA Universal Printer 2' -ErrorAction Stop)) { throw 'Driver registration not verified.' }
+    Complete-SetupStep 'toshiba' 'Print driver registration verified'
+    Write-Log 'Toshiba Universal Printer 2 registered.' -Level Success
+}
+function Show-OfficeDeployment {
+    $f = New-Object Windows.Forms.Form
+    $f.Text = 'Microsoft 365 Office Deployment Tool'; $f.ClientSize = New-Object Drawing.Size(600,680); $f.StartPosition='CenterParent'; $f.AutoScroll=$true
+    $f.Font = New-Object Drawing.Font('Segoe UI',10)
+    function Add-OdtControl($type,$text,$x,$y,$w,$h) {
+        $c = New-Object "System.Windows.Forms.$type"; $c.Text=$text; $c.SetBounds($x,$y,$w,$h); $f.Controls.Add($c); return $c
+    }
+    $null=Add-OdtControl Label 'Edition / licence' 15 12 170 24
+    $product=Add-OdtControl ComboBox '' 190 12 390 28; $product.DropDownStyle='DropDownList'; $product.Items.AddRange(@('Microsoft 365 Apps for enterprise','Microsoft 365 Apps for business')); $product.SelectedIndex=0
+    $null=Add-OdtControl Label 'Architecture' 15 48 170 24
+    $arch=Add-OdtControl ComboBox '' 190 48 390 28; $arch.DropDownStyle='DropDownList'; $arch.Items.AddRange(@('64','32')); $arch.SelectedIndex=0
+    $null=Add-OdtControl Label 'Update channel' 15 84 170 24
+    $channel=Add-OdtControl ComboBox '' 190 84 390 28; $channel.DropDownStyle='DropDownList'; $channel.Items.AddRange(@('MonthlyEnterprise','Current','SemiAnnual')); $channel.SelectedIndex=0
+    $null=Add-OdtControl Label 'Language' 15 120 170 24
+    $lang=Add-OdtControl ComboBox '' 190 120 390 28; $lang.DropDownStyle='DropDownList'; $lang.Items.AddRange(@('en-us','en-gb','MatchOS')); $lang.SelectedIndex=0
+    $null=Add-OdtControl Label 'Applications to include' 15 160 560 25
+    $apps=Add-OdtControl CheckedListBox '' 15 188 570 164; $apps.CheckOnClick=$true; $apps.MultiColumn=$true; $apps.ColumnWidth=260
+    foreach ($a in @('Word','Excel','PowerPoint','Outlook','OneNote','Access','Teams','OneDrive','Publisher','Lync','OutlookForWindows')) { [void]$apps.Items.Add($a,($a -in @('Word','Excel','PowerPoint','Outlook','OneNote','Teams','OneDrive'))) }
+    $null=Add-OdtControl Label 'Source / cache location' 15 360 560 24
+    $source=Add-OdtControl TextBox $script:officeShare 15 385 570 28
+    $cdn=Add-OdtControl CheckBox 'Install directly from Microsoft CDN instead of cache' 15 418 570 26
+    $silent=Add-OdtControl CheckBox 'Silent installation (accept Office EULA)' 15 448 570 26; $silent.Checked=$true
+    $shared=Add-OdtControl CheckBox 'Shared computer activation (requires eligible licence)' 15 478 570 26
+    $download=Add-OdtControl Button 'Download Office files' 15 515 180 38
+    $install=Add-OdtControl Button 'Install Office' 205 515 180 38
+    $both=Add-OdtControl Button 'Download + install' 395 515 190 38
+    $update=Add-OdtControl Button 'Update ODT on share' 15 565 180 35
+    $status=Add-OdtControl Label 'Ready. Existing Office applications may be changed.' 15 608 570 38
+    if ($script:setupState.ContainsKey('office-download')) { $download.Text='Download again [Done]' }
+    $run = {
+        param($sender,$eventArgs)
+        try {
+            $ErrorActionPreference='Stop'
+            foreach ($b in @($download,$install,$both,$update)) { $b.Enabled=$false }
+            $f.Refresh()
+            if ($sender -eq $update) { Update-OfficeDeploymentTool -Destination $script:officeShare | ForEach-Object { Write-Log $_ }; $status.Text='ODT updated.'; return }
+            $mode = if ($sender -eq $download) {'Download'} elseif ($sender -eq $both) {'Both'} else {'Install'}
+            if ($apps.CheckedItems.Count -eq 0) { throw 'Select at least one application.' }
+            if ($mode -ne 'Install' -and $lang.Text -eq 'MatchOS') { throw 'Select an explicit language for offline downloads.' }
+            if ($mode -ne 'Install' -and $cdn.Checked) { throw 'Uncheck CDN-only to download to a cache.' }
+            if ($mode -ne 'Download' -and [Windows.Forms.MessageBox]::Show($f,'Apply Office configuration? Excluded apps may be removed from existing Office installations. Close Office apps first.','Confirm installation','YesNo','Warning') -ne 'Yes') { return }
+            $setup=Join-Path $script:officeShare 'setup.exe'
+            if (-not (Test-Path -LiteralPath $setup)) { throw 'ODT setup.exe not found on the share. Run Update ODT on share first.' }
+            $sig=Get-AuthenticodeSignature -LiteralPath $setup
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation') { throw 'ODT setup.exe signature validation failed.' }
+            if ($cdn.Checked) { $localOdt=Join-Path $script:appsPath 'ODT-CDN'; New-Item -ItemType Directory -Path $localOdt -Force | Out-Null; $localSetup=Join-Path $localOdt 'setup.exe'; Copy-Item -LiteralPath $setup -Destination $localSetup -Force; $setup=$localSetup }
+            $pidValue=if ($product.SelectedIndex -eq 0) {'O365ProPlusRetail'} else {'O365BusinessRetail'}
+            $xml=New-Object Xml.XmlDocument; $root=$xml.CreateElement('Configuration'); [void]$xml.AppendChild($root)
+            $add=$xml.CreateElement('Add'); [void]$root.AppendChild($add); $add.SetAttribute('OfficeClientEdition',$arch.Text); $add.SetAttribute('Channel',$channel.Text)
+            if (-not $cdn.Checked) { if (-not $source.Text.Trim()) { throw 'Enter a cache path.' }; $add.SetAttribute('SourcePath',$source.Text.Trim()); if ($mode -ne 'Install') { New-Item -ItemType Directory -Path $source.Text.Trim() -Force | Out-Null } }
+            $prod=$xml.CreateElement('Product'); $prod.SetAttribute('ID',$pidValue); [void]$add.AppendChild($prod)
+            $language=$xml.CreateElement('Language'); $language.SetAttribute('ID',$lang.Text); if ($lang.Text -eq 'MatchOS') { $language.SetAttribute('Fallback','en-us') }; [void]$prod.AppendChild($language)
+            foreach ($a in $apps.Items) { if ($a -notin $apps.CheckedItems) { $ex=$xml.CreateElement('ExcludeApp'); $ex.SetAttribute('ID',$(if ($a -eq 'OneDrive') {'Groove'} else {$a})); [void]$prod.AppendChild($ex) } }
+            $display=$xml.CreateElement('Display'); $display.SetAttribute('Level',$(if($silent.Checked){'None'}else{'Full'})); $display.SetAttribute('AcceptEULA',$(if($silent.Checked){'TRUE'}else{'FALSE'})); [void]$root.AppendChild($display)
+            $prop=$xml.CreateElement('Property'); $prop.SetAttribute('Name','SharedComputerLicensing'); $prop.SetAttribute('Value',$(if($shared.Checked){'1'}else{'0'})); [void]$root.AppendChild($prop)
+            Ensure-Directory $script:appsPath; $config=Join-Path $script:appsPath ('Office-' + [guid]::NewGuid() + '.xml'); $xml.Save($config)
+            if ($mode -in @('Download','Both')) { $status.Text='Downloading Office content...'; $f.Refresh(); Start-LoggedProcess -FilePath $setup -Arguments "/download `"$config`"" -Description 'ODT download' -Wait; Complete-SetupStep 'office-download' 'ODT download returned success'; $download.Text='Download again [Done]' }
+            if ($mode -in @('Install','Both')) { $status.Text='Installing Office...'; $f.Refresh(); Start-LoggedProcess -FilePath $setup -Arguments "/configure `"$config`"" -Description 'ODT configure' -Wait; $c2r=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Office\ClickToRun\Configuration' -ErrorAction Stop; if (($c2r.ProductReleaseIds -split ',') -notcontains $pidValue) { throw 'Office product registration could not be verified.' }; Complete-SetupStep 'office' 'ODT successful; product registered' }
+             $status.Text='Completed successfully. Configuration saved in C:\apps.'
+        } catch { $status.Text=$_.Exception.Message; Write-Log $_.Exception.Message -Level Error; [void][Windows.Forms.MessageBox]::Show($f,$_.Exception.Message,'Office deployment error') }
+        finally { foreach ($b in @($download,$install,$both,$update)) { $b.Enabled=$true } }
+    }
+    foreach ($b in @($download,$install,$both,$update)) { $b.Add_Click($run) }
+    try { [void]$f.ShowDialog($script:mainForm) } finally { $f.Dispose() }
+}
+
 function New-ActionButton {
     param(
         [string]$Text,
@@ -1322,20 +1648,36 @@ $userTasksTab.Controls.Add($userFlow)
 $newPcTab = New-Object System.Windows.Forms.TabPage
 $newPcTab.Text = "New PC Setup"
 $newPcFlow = New-TabFlowPanel
-$newPcFlow.Controls.Add((New-SectionLabel -Text "Provisioning and setup"))
-$newPcFlow.Controls.Add((New-ActionButton -Text "Open New PC Files Folder" -OnClick { Invoke-UiAction -Name "Open New PC Files Folder" -Action { Open-NewPCFiles } }))
-$newPcFlow.Controls.Add((New-ActionButton -Text "Download and Open Ninite" -OnClick { Invoke-UiAction -Name "Download and Open Ninite" -Action { Download-And-Open-Ninite } }))
-$newPcFlow.Controls.Add((New-ActionButton -Text "Download MS Teams" -OnClick { Invoke-UiAction -Name "Download MS Teams" -Action { Download-MS-Teams } }))
-$newPcFlow.Controls.Add((New-ActionButton -Text "Change PC Name" -OnClick { Invoke-UiAction -Name "Change PC Name" -Action { Change-PCName } }))
-$newPcFlow.Controls.Add((New-ActionButton -Text "Join RPI Domain" -OnClick { Invoke-UiAction -Name "Join RPI Domain" -Action { Join-Domain } }))
-$newPcFlow.Controls.Add((New-ActionButton -Text "Update Windows" -OnClick { Invoke-UiAction -Name "Update Windows" -Action { Update-Windows } }))
-$newPcFlow.Controls.Add((New-ActionButton -Text "Install Adobe Acrobat Reader 32-bit" -OnClick { Invoke-UiAction -Name "Install Adobe Reader" -Action { Install-AdobeReader } }))
-$newPcFlow.Controls.Add((New-ActionButton -Text "Remove HP Bloatware" -OnClick { Invoke-UiAction -Name "Remove HP Bloatware" -Action { Remove-HPBloatware } }))
-$newPcFlow.Controls.Add((New-ActionButton -Text "Install First Focus Agent" -OnClick { Invoke-UiAction -Name "Install First Focus Agent" -Action { Download-Agent } }))
-$newPcFlow.Controls.Add((New-ActionButton -Text "Install Bluebeam 21" -OnClick { Invoke-UiAction -Name "Install Bluebeam 21" -Action { Download-Bluebeam21 } }))
-$newPcFlow.Controls.Add((New-ActionButton -Text "Install Revizto" -OnClick { Invoke-UiAction -Name "Install Revizto" -Action { Download-Revizto } }))
-$newPcFlow.Controls.Add((New-ActionButton -Text "Install Barco ClickShare (Silent)" -OnClick { Invoke-UiAction -Name "Install Barco ClickShare" -Action { Download-And-Install-ClickShare } }))
-$newPcFlow.Controls.Add((New-ActionButton -Text "Install Microsoft Outlook Classic" -OnClick { Invoke-UiAction -Name "Install Microsoft Outlook Classic" -Action { Download-And-Install-OutlookClassic } }))
+$newPcFlow.Controls.Add((New-SectionLabel -Text "Provisioning and setup (green = completed; click to rerun)"))
+$newPcFlow.Controls.Add((New-SetupButton -Id "wifi" -Text "Wi-Fi Manager - Scan and Connect" -Action { Show-WifiManager }))
+$newPcFlow.Controls.Add((New-ActionButton -Text "Open New PC Files Folder" -OnClick { Open-NewPCFiles }))
+$newPcFlow.Controls.Add((New-SetupButton -Id "ninite" -Text "Download and Open Ninite" -Action { Download-And-Open-Ninite } -Manual))
+$newPcFlow.Controls.Add((New-SetupButton -Id "teams" -Text "Download MS Teams" -Action { Download-MS-Teams }))
+$newPcFlow.Controls.Add((New-SetupButton -Id "rename" -Text "Change PC Name" -Action { Change-PCName }))
+$newPcFlow.Controls.Add((New-SetupButton -Id "domain" -Text "Join RPI Domain" -Action { Join-Domain }))
+$newPcFlow.Controls.Add((New-SetupButton -Id "entra" -Text "Join Microsoft Entra ID" -Action { Start-RepairEntraJoin }))
+$newPcFlow.Controls.Add((New-SetupButton -Id "entra-verify" -Text "Verify Microsoft Entra Join" -Action { Test-RepairEntraJoin; if ((Get-RepairEntraState).EntraJoined) { Complete-SetupStep entra; Complete-SetupStep entra-verify } }))
+$newPcFlow.Controls.Add((New-SetupButton -Id "windows-update" -Text "Update Windows" -Action { Update-Windows } -Manual))
+$newPcFlow.Controls.Add((New-SetupButton -Id "adobe" -Text "Install Adobe Acrobat Reader 32-bit" -Action { Install-AdobeReader }))
+$newPcFlow.Controls.Add((New-SetupButton -Id "hp" -Text "Remove HP Bloatware" -Action { Remove-HPBloatware } -Manual))
+$newPcFlow.Controls.Add((New-SetupButton -Id "agent" -Text "Install First Focus Agent" -Action { Download-Agent }))
+$newPcFlow.Controls.Add((New-SetupButton -Id "bluebeam" -Text "Install Bluebeam 21" -Action { Download-Bluebeam21 }))
+$newPcFlow.Controls.Add((New-SetupButton -Id "revizto" -Text "Install Revizto" -Action { Download-Revizto }))
+$newPcFlow.Controls.Add((New-SetupButton -Id "toshiba" -Text "Install Toshiba Universal Printer 2" -Action { Install-ToshibaUniversal2 }))
+$newPcFlow.Controls.Add((New-SetupButton -Id "office" -Text "Microsoft 365 Office Installer (ODT)" -Action { Show-OfficeDeployment }))
+$newPcFlow.Controls.Add((New-SetupButton -Id "outlook" -Text "Install Microsoft Outlook Classic" -Action { Download-And-Install-OutlookClassic } -Manual))
+$newPcFlow.Controls.Add((New-ActionButton -Text "Refresh setup completion" -OnClick {
+    try {
+        if ((Get-RepairEntraState).EntraJoined) { Complete-SetupStep entra; Complete-SetupStep 'entra-verify' }
+        $serial=(Get-CimInstance Win32_BIOS).SerialNumber
+        if ($env:COMPUTERNAME -eq "RPI-$serial") { Complete-SetupStep rename 'Current hostname verified' }
+        $cs=Get-CimInstance Win32_ComputerSystem
+        if ($cs.PartOfDomain -and $cs.Domain -eq 'rootprojects.local') { Complete-SetupStep domain 'Domain membership verified' }
+        if (Get-PrinterDriver -Name 'TOSHIBA Universal Printer 2' -ErrorAction SilentlyContinue) { Complete-SetupStep toshiba 'Driver verified' }
+        Refresh-SetupButtons
+    } catch { Show-ErrorDialog 'Setup progress' $_.Exception.Message }
+}))
+$newPcFlow.Controls.Add((New-ActionButton -Text "Reset setup checklist" -OnClick { if (Confirm-Action 'Clear recorded completion history? No software will be removed.') { $script:setupState=@{}; Save-SetupState; Refresh-SetupButtons } }))
 $newPcTab.Controls.Add($newPcFlow)
 
 $statusTab = New-Object System.Windows.Forms.TabPage
@@ -1487,6 +1829,8 @@ $script:mainForm.Add_Shown({
     try {
         Set-Status -Message "Initializing support folders"
         Initialize-SupportFiles
+        Initialize-SetupState
+        Update-SetupDetectedState
         Set-Status -Message "Ready"
         Write-Log -Message "Device status checks are available from the Device Status tab." -Level "Info"
     } catch {
@@ -1498,6 +1842,7 @@ $script:mainForm.Add_Shown({
 if ($SmokeTest) {
     try {
         Initialize-SupportFiles
+        Initialize-SetupState
         Set-Status -Message "Smoke test complete"
     } catch {
         Write-Log -Message "Smoke test failed. $($_.Exception.Message)" -Level "Error"
